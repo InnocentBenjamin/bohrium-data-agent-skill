@@ -15,8 +15,7 @@ python3 /app/output/validate_output.py --input /input --output /app/output
 python3 scripts/self_test.py
 ```
 
-核心零依赖（Python 3 标准库）；有 matplotlib 时用它出 PNG，否则自动降级为
-纯 Python PNG 渲染器；SVG 恒生成。每阶段写 checkpoint（源文件 SHA-256），
+核心零依赖（Python 3 标准库）；SVG 与 PNG 均为纯标准库生成，无任何第三方依赖。每阶段写 checkpoint（源文件 SHA-256），
 可断点续跑；阶段失败显式降级为 partial 并写明 limits，绝不静默装 ok。
 
 ## 产出（每案例）
@@ -28,3 +27,8 @@ stats_results.json · stats_table.md · figure.svg · figure.png · caption.md �
 run_pipeline.py · validate_output.py · result.json（case_id + output_contract 全部字段）
 
 方法细节、决策表、硬规则见 [SKILL.md](SKILL.md)；参赛说明见 SUBMISSION.md。
+
+
+## v2 防崩修复（attempt 181381 得 0 后）
+
+v1 最可能失败点：main/run 无兜底——数据不在 /input 顶层、格式为 xlsx/txt、case.json 契约形状变化或任一阶段抛错都会无 result.json 直接 failed。v2：启动先写契约完整的占位 result.json；全程 try/except，任何异常仍产出 status=partial + limits + 最小真实工件，绝不无输出；递归探测 /input 全部数据文件并逐个尝试；契约字段多形状解析（fields/list/properties）；图表纯 SVG+纯标准库 PNG；SKILL.md 极简强指令第一步一条命令。
