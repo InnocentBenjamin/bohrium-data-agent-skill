@@ -1,0 +1,9 @@
+name,group,value,score
+a,ctrl,1.2,10
+b,ctrl,1.5,12
+c,ctrl,NA,11
+d,treat,2.4,18
+e,treat,2.7,20
+f,TREAT,2.5,19
+g,treat,-999,17
+h,ctrl,1.4,10

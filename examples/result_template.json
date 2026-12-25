@@ -1,0 +1,16 @@
+{
+  "_comment": "Template only; run_pipeline.py generates result.json with case_id + every output_contract field verbatim plus the fields below.",
+  "case_id": "<from case.json>",
+  "status": "ok | partial | no_analysis",
+  "summary": "pipeline summary + primary result sentence (test, statistic, exact p, effect, 95% CI)",
+  "method": "decision-table-chosen test",
+  "effect_size": 0.0,
+  "p_value": 0.0,
+  "files": ["report.md", "cleaned.csv", "stats_results.json", "figure.svg", "figure.png", "result.json"],
+  "sources": ["source file + sha256 + rows (+ sqlite table/query)"],
+  "assumptions": ["target/group selection", "assumption checks"],
+  "warnings": [],
+  "change_records": ["R1..R6 with counts"],
+  "checkpoints": [{"stage": "01_ingest", "status": "ok"}],
+  "limits": ["required when status is partial"]
+}
