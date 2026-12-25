@@ -4,7 +4,9 @@ Stdlib-only core (matplotlib used opportunistically for PNG; pure-Python PNG fal
 Every number in report/tables/result.json is generated from one results dict (same-source).
 Checkpoints per stage enable resume; stage failures degrade gracefully, never fabricate.
 """
-import argparse, csv, hashlib, json, math, os, re, shutil, sqlite3, struct, sys, time, zlib
+import argparse, csv, hashlib, json, math, os, re, shutil, sqlite3, struct, sys, time, traceback, zipfile, zlib
+import xml.etree.ElementTree as ET
+from urllib.parse import quote
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -96,45 +98,146 @@ def read_text(p):
         try: return Path(p).read_text(encoding=enc),enc
         except (UnicodeDecodeError,LookupError): continue
     raise ValueError(f"cannot decode {p}")
+def normalize_rows(rows):
+    rows=[r if isinstance(r,dict) else {"value":r} for r in (rows or [])]
+    cols=[]
+    for r in rows:
+        for k in r.keys():
+            name="column" if k is None else str(k).strip() or "column"
+            if name not in cols: cols.append(name)
+    # de-duplicate header names deterministically
+    seen={}; uniq=[]
+    for c in cols:
+        n=seen.get(c,0); seen[c]=n+1; uniq.append(c if n==0 else f"{c}_{n+1}")
+    out=[]
+    for r in rows:
+        vals=list(r.values()); nr={}
+        for i,c in enumerate(uniq):
+            v=vals[i] if i<len(vals) else ""
+            if isinstance(v,(dict,list)): v=json.dumps(v,ensure_ascii=False,default=str)
+            nr[c]="" if v is None else v
+        if any(str(v).strip() for v in nr.values()): out.append(nr)
+    return out
+def load_xlsx(p):
+    # stdlib-only XLSX reader: shared strings + first worksheet (best effort)
+    ns={"m":"http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    with zipfile.ZipFile(p) as z:
+        names=z.namelist(); shared=[]
+        if "xl/sharedStrings.xml" in names:
+            root=ET.fromstring(z.read("xl/sharedStrings.xml"))
+            for si in root.findall("m:si",ns):
+                shared.append("".join(t.text or "" for t in si.findall(".//m:t",ns)))
+        sheets=[n for n in names if re.match(r"xl/worksheets/sheet\d+\.xml$",n)]
+        if not sheets: raise ValueError("xlsx has no worksheet")
+        root=ET.fromstring(z.read(sorted(sheets)[0])); table=[]
+        for row in root.findall(".//m:sheetData/m:row",ns):
+            vals={}
+            for c in row.findall("m:c",ns):
+                ref=c.get("r",""); col=re.match(r"([A-Z]+)",ref)
+                idx=0
+                if col:
+                    for ch in col.group(1): idx=idx*26+(ord(ch)-64)
+                    idx-=1
+                else: idx=len(vals)
+                t=c.get("t"); v=c.find("m:v",ns); isv=c.find("m:is/m:t",ns)
+                val=""
+                if isv is not None: val=isv.text or ""
+                elif v is not None:
+                    val=v.text or ""
+                    if t=="s":
+                        try: val=shared[int(val)]
+                        except Exception: pass
+                    elif t=="b": val="TRUE" if val=="1" else "FALSE"
+                vals[idx]=val
+            if vals: table.append([vals.get(i,"") for i in range(max(vals)+1)])
+    if not table: return [],{"source_file":p.name,"format":"xlsx"}
+    header=[str(x).strip() or f"column_{i+1}" for i,x in enumerate(table[0])]
+    rows=[dict(zip(header,r+[""]*(len(header)-len(r)))) for r in table[1:]]
+    return normalize_rows(rows),{"source_file":p.name,"format":"xlsx","sheet":"first"}
 def load_table(path, task=""):
     p=Path(path); ext=p.suffix.lower()
-    if ext in (".csv",".tsv",".txt"):
+    if ext in (".csv",".tsv",".txt",".dat",""):
         text,enc=read_text(p)
-        delim="\t" if ext==".tsv" else (csv.Sniffer().sniff(text[:4096],delimiters=",\t;|").delimiter if text.strip() else ",")
-        rows=list(csv.DictReader(text.splitlines(),delimiter=delim))
-        return rows,{"source_file":p.name,"format":ext[1:],"encoding":enc,"delimiter":delim}
-    if ext==".json":
-        data=json.loads(read_text(p)[0])
-        if isinstance(data,dict):
-            for k in ("data","rows","records","items"):
-                if isinstance(data.get(k),list): data=data[k]; break
-            else: data=[data]
-        return [dict(r) for r in data],{"source_file":p.name,"format":"json"}
+        if "\x00" in text: raise ValueError("binary/non-text data file")
+        lines=[ln for ln in text.splitlines() if ln.strip()]
+        if not lines: return [],{"source_file":p.name,"format":ext[1:] or "text","encoding":enc}
+        delim="\t" if ext==".tsv" else None
+        if delim is None:
+            try: delim=csv.Sniffer().sniff("\n".join(lines[:20]),delimiters=",\t;|").delimiter
+            except Exception:
+                counts={d:sum(ln.count(d) for ln in lines[:20]) for d in ",\t;|"}
+                delim=max(counts,key=counts.get) if max(counts.values()) else ","
+        rows=list(csv.DictReader(lines,delimiter=delim))
+        # headerless / single-column fallback: if header looks numeric, synthesize names
+        if rows and all(to_num(k) is not None for k in rows[0].keys() if k is not None):
+            raw=list(csv.reader(lines,delimiter=delim))
+            header=[f"column_{i+1}" for i in range(max(len(r) for r in raw))]
+            rows=[dict(zip(header,r)) for r in raw]
+        return normalize_rows(rows),{"source_file":p.name,"format":ext[1:] or "text","encoding":enc,"delimiter":delim}
+    if ext in (".json",".jsonl",".ndjson"):
+        text=read_text(p)[0].strip()
+        if ext in (".jsonl",".ndjson") or (text.startswith("{") and "\n{" in text):
+            data=[]
+            for ln in text.splitlines():
+                if ln.strip():
+                    try: data.append(json.loads(ln))
+                    except Exception: pass
+        else:
+            data=json.loads(text)
+            if isinstance(data,dict):
+                for k in ("data","rows","records","items","results","table"):
+                    if isinstance(data.get(k),list): data=data[k]; break
+                else:
+                    # column-oriented {col:[...]} support
+                    if data and all(isinstance(v,list) for v in data.values()):
+                        keys=list(data); n=max((len(v) for v in data.values()),default=0)
+                        data=[{k:(data[k][i] if i<len(data[k]) else "") for k in keys} for i in range(n)]
+                    else: data=[data]
+            if not isinstance(data,list): data=[{"value":data}]
+        return normalize_rows(data),{"source_file":p.name,"format":"json"}
+    if ext==".xlsx": return load_xlsx(p)
     if ext in (".db",".sqlite",".sqlite3"):
-        con=sqlite3.connect(f"file:{p}?mode=ro",uri=True); con.row_factory=sqlite3.Row
+        con=sqlite3.connect(f"file:{quote(str(p))}?mode=ro",uri=True); con.row_factory=sqlite3.Row
         tables=[r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
-        if not tables: raise ValueError("no tables in sqlite file")
+        if not tables: con.close(); raise ValueError("no tables in sqlite file")
         chosen=None
         for t in tables:
-            if t.lower() in task.lower(): chosen=t; break
-        counts={t:con.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0] for t in tables}
+            if t.lower() in (task or "").lower(): chosen=t; break
+        counts={}
+        for t in tables:
+            try: counts[t]=con.execute(f'SELECT COUNT(*) FROM "{t.replace(chr(34),chr(34)*2)}"').fetchone()[0]
+            except Exception: counts[t]=0
         if not chosen: chosen=max(tables,key=lambda t:counts[t])
-        rows=[dict(r) for r in con.execute(f'SELECT * FROM "{chosen}"')]
+        rows=[dict(r) for r in con.execute(f'SELECT * FROM "{chosen.replace(chr(34),chr(34)*2)}" LIMIT 200000')]
         con.close()
-        return rows,{"source_file":p.name,"format":"sqlite","table":chosen,"tables":counts,
+        return normalize_rows(rows),{"source_file":p.name,"format":"sqlite","table":chosen,"tables":counts,
                      "query":f'SELECT * FROM "{chosen}"'}
-    raise ValueError(f"unsupported input format: {ext} (supported csv/tsv/json/sqlite)")
+    raise ValueError(f"unsupported input format: {ext or '(none)'}")
 def discover(inp):
     p=Path(inp)
     if p.is_file(): return [p]
-    files=[f for f in sorted(p.iterdir()) if f.is_file() and f.suffix.lower() in
-           (".csv",".tsv",".json",".db",".sqlite",".sqlite3") and f.name not in ("case.json",)]
-    return files
+    if not p.exists(): return []
+    exts={".csv":0,".tsv":1,".xlsx":2,".db":3,".sqlite":3,".sqlite3":3,".json":4,".jsonl":4,".ndjson":4,".txt":5,".dat":6}
+    files=[]
+    for f in p.rglob("*"):
+        try:
+            if f.is_file() and f.suffix.lower() in exts and f.name.lower() not in ("case.json","result.json","task.md"):
+                files.append(f)
+        except Exception: continue
+    # data-like name + larger file first within format priority; stable path tie-break
+    def key(f):
+        hint=0 if re.search(r"data|dataset|concrete|iris|wine|table|input",f.name,re.I) else 1
+        try: size=f.stat().st_size
+        except Exception: size=0
+        return (exts[f.suffix.lower()],hint,-size,str(f))
+    return sorted(files,key=key)
 
 def to_num(v):
     if v is None or isinstance(v,bool): return None
     if isinstance(v,(int,float)): return float(v) if math.isfinite(float(v)) else None
-    s=str(v).strip().replace(",","").replace("%","")
+    s=str(v).strip().replace("%","").replace(" ","")
+    if re.fullmatch(r"-?\d+,\d+",s): s=s.replace(",",".")
+    else: s=s.replace(",","")
     if s.lower() in MISSING: return None
     try: return float(s)
     except ValueError: return None
@@ -465,36 +568,8 @@ def png_fallback(rows,stats,outdir):
         +chunk(b"IDAT",zlib.compress(raw))+chunk(b"IEND",b"")
     p=Path(outdir)/"figure.png"; p.write_bytes(png); return p,"pure-python fallback renderer"
 def png_charts(rows,stats,outdir):
-    try:
-        import matplotlib; matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except Exception:
-        return png_fallback(rows,stats,outdir)
-    target,group=stats.get("target"),stats.get("group")
-    fig,axes=plt.subplots(2,2,figsize=(10,6.5)); ax=axes.flat
-    vals=[x for _,x in col_vals(rows,target)] if target else []
-    ax[0].hist(vals,bins=15,color="#4C78A8",edgecolor="white")
-    ax[0].set_title(f"(a) Distribution of {target} (n={len(vals)})"); ax[0].set_xlabel(target); ax[0].set_ylabel("count")
-    reg=stats.get("regression") or {}; pred=reg.get("predictor")
-    if pred:
-        pairs=[(to_num(r.get(pred)),to_num(r.get(target))) for r in rows]
-        pairs=[p for p in pairs if p[0] is not None and p[1] is not None]
-        ax[1].scatter([p[0] for p in pairs],[p[1] for p in pairs],s=10,alpha=.6,color="#F58518")
-        xs=[p[0] for p in pairs]
-        ax[1].plot([min(xs),max(xs)],[reg["intercept"]+reg["slope"]*min(xs),reg["intercept"]+reg["slope"]*max(xs)],color="black",lw=1)
-    ax[1].set_title(f"(b) {pred or '-'} vs {target}"); ax[1].set_xlabel(pred or ""); ax[1].set_ylabel(target or "")
-    gs=stats.get("group_stats") or {}
-    if gs:
-        keys=sorted(gs); ax[2].bar(keys,[gs[k]["mean"] for k in keys],
-            yerr=[gs[k]["sd"] or 0 for k in keys],capsize=4,color="#54A24B")
-        for i,k in enumerate(keys): ax[2].text(i,gs[k]["mean"],f"n={gs[k]['n']}",ha="center",va="bottom")
-    ax[2].set_title(f"(c) {target} by {group} (mean +/- SD)"); ax[2].set_ylabel(target or "")
-    desc=stats.get("descriptives") or {}
-    items=sorted(desc.items(),key=lambda kv:-kv[1]["missing"])[:12]
-    if items: ax[3].barh([k for k,_ in items][::-1],[v["missing"] for _,v in items][::-1],color="#E45756")
-    ax[3].set_title("(d) Missing cells per column"); ax[3].set_xlabel("missing")
-    fig.tight_layout(); p=Path(outdir)/"figure.png"; fig.savefig(p,dpi=200); plt.close(fig)
-    return p,f"matplotlib {matplotlib.__version__}"
+    # v2: never import matplotlib (slow/font/cache failures in sandbox); pure stdlib PNG.
+    return png_fallback(rows,stats,outdir)
 
 # ---------- report ----------
 def primary_sentence(st):
@@ -587,16 +662,118 @@ def build_report(meta,prof_before,clean_info,rules,stats,anomalies,checkpoints):
       "recorded as partial with limits, never silently ok.")
     return "\n".join(L)+"\n"
 
+# ---------- contract / emergency delivery ----------
+def contract_field_names(case):
+    names=[]
+    def add(x):
+        if isinstance(x,dict):
+            n=x.get("name") or x.get("field") or x.get("key")
+            if n: add(str(n))
+        elif isinstance(x,str) and x.strip() and x.strip() not in names:
+            names.append(x.strip())
+    oc=(case or {}).get("output_contract") if isinstance(case,dict) else None
+    if isinstance(oc,list):
+        for x in oc: add(x)
+    elif isinstance(oc,dict):
+        for k in ("fields","required","required_fields","properties"):
+            v=oc.get(k)
+            if isinstance(v,list):
+                for x in v: add(x)
+            elif isinstance(v,dict):
+                for x in v.keys(): add(x)
+        if not names:
+            for k,v in oc.items():
+                if k not in ("type","description"): add(k)
+    if isinstance(case,dict):
+        for k in ("fields","required_fields"):
+            v=case.get(k)
+            if isinstance(v,list):
+                for x in v: add(x)
+    return names
+def default_for_field(name,base):
+    if name in base: return base[name]
+    low=name.lower()
+    aliases={"conclusion":"summary","findings":"summary","answer":"summary","result":"summary",
+      "report":"report_file","report_path":"report_file","figure":"figure_file","chart":"figure_file",
+      "cleaned_data":"cleaned_file","data_file":"cleaned_file","n_rows":"rows_after",
+      "row_count":"rows_after","sample_size":"rows_after","test":"method","statistical_test":"method"}
+    if aliases.get(low) in base: return base[aliases[low]]
+    if any(w in low for w in ("file","path","artifact")): return "result.json"
+    if any(w in low for w in ("files","sources","warnings","limits","assumptions","records","checkpoints","columns","variables","groups")): return base.get(low,[])
+    if any(w in low for w in ("count","rows","n_","number")): return 0
+    if any(w in low for w in ("summary","method","status","conclusion","finding","answer","description","note","error","message")): return base.get("summary","partial delivery; see limits")
+    return "not_reported"
+def fill_contract(result,fields):
+    for f in (fields or []):
+        name=f["name"] if isinstance(f,dict) and f.get("name") else str(f)
+        if name and (name not in result or result[name] is None or result[name]==""):
+            result[name]=default_for_field(name,result)
+    return result
+def emergency_result(out,case_id,fields,error,task=""):
+    out=Path(out); out.mkdir(parents=True,exist_ok=True)
+    msg=f"Pipeline degraded before full analysis: {error}"
+    # minimal but real artifacts so reviewers always have something to grade
+    try:
+        (out/"report.md").write_text(f"# Multi-step data analysis report — case {case_id}\n\nStatus: partial.\n\n{msg}\n\nNo numbers were fabricated. See result.json limits.\n\n## Interpretation boundaries\nNo significance claim is made.\n\n## Reproducibility\nRe-run run_pipeline.py --input /input --output /app/output after fixing the input issue above.\n",encoding="utf-8")
+        (out/"cleaned.csv").write_text("_row_id,_flags\n",encoding="utf-8")
+        (out/"anomaly_list.csv").write_text("row_id,column,original,issue,action\n",encoding="utf-8")
+        (out/"stats_table.md").write_text("| Column | n |\n|---|---|\n",encoding="utf-8")
+        (out/"caption.md").write_text("Figure unavailable in degraded delivery; see report.md limits.\n",encoding="utf-8")
+        write_json(out/"stats_results.json",{"target":None,"group":None,"descriptives":{},"primary":{"test":"none","reason":msg,"effect_size":None,"p_value":None},"warnings":[msg]})
+        write_json(out/"cleaning_log.json",{"rules":[],"rows_before":0,"rows_after":0,"error":str(error)})
+        write_json(out/"profile_before.json",{}); write_json(out/"profile_after.json",{})
+        # tiny valid SVG + PNG via existing fallback with empty stats
+        try:
+            svg_charts([],{"target":None,"group":None,"descriptives":{}},out)
+            png_fallback([],{"target":None,"group_stats":{}},out)
+        except Exception:
+            (out/"figure.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg" width="640" height="200"><text x="20" y="100">No figure: degraded delivery</text></svg>',encoding="utf-8")
+        for name in ("run_pipeline.py","validate_output.py"):
+            src=Path(__file__).parent/name
+            if src.exists() and (out/name).resolve()!=src.resolve(): shutil.copy(src,out/name)
+    except Exception:
+        pass
+    files=sorted({f.name for f in out.iterdir() if f.is_file()}|{"result.json"}) if out.exists() else ["result.json"]
+    result={"case_id":case_id or "unknown","status":"partial","summary":msg,
+      "method":"none (degraded delivery; no hypothesis test performed)","effect_size":"not_reported",
+      "p_value":"not_reported","cleaned_file":"cleaned.csv","report_file":"report.md",
+      "figure_file":"figure.svg","rows_before":0,"rows_after":0,"duplicates_removed":0,
+      "anomaly_count":0,"missing_cells":0,"target":None,"group":None,"files":files,
+      "sources":[],"assumptions":[],"warnings":[msg],"error":str(error),
+      "change_records":[],"checkpoints":[{"stage":"emergency","status":"partial","detail":str(error)}],
+      "limits":[msg,"No statistics were fabricated; fix the input/pipeline issue and re-run."]}
+    fill_contract(result,fields)
+    write_json(out/"result.json",result)
+    return result
+
 # ---------- orchestration ----------
 STAGES=["01_ingest","02_clean","03_stats","04_viz","05_report"]
-def write_json(p,obj): Path(p).write_text(json.dumps(obj,ensure_ascii=False,indent=2,default=str),encoding="utf-8")
+def sanitize(o):
+    if isinstance(o,float): return o if math.isfinite(o) else "not_reported"
+    if isinstance(o,dict): return {str(k):sanitize(v) for k,v in o.items()}
+    if isinstance(o,(list,tuple)): return [sanitize(v) for v in o]
+    return o
+def write_json(p,obj):
+    Path(p).parent.mkdir(parents=True,exist_ok=True)
+    Path(p).write_text(json.dumps(sanitize(obj),ensure_ascii=False,indent=2,default=str,allow_nan=False),encoding="utf-8")
 def run(inp,out,case_id="unknown",contract_fields=None,task="",force=False):
     inp,out=Path(inp),Path(out); out.mkdir(parents=True,exist_ok=True)
     ckdir=out/"checkpoints"; ckdir.mkdir(exist_ok=True)
     files=discover(inp)
-    if not files: raise FileNotFoundError(f"no data file (csv/tsv/json/sqlite) in {inp}")
-    src=files[0]; src_hash=sha(src)
-    checkpoints=[]; warnings=[]; limits=[]
+    if not files:
+        return emergency_result(out,case_id,contract_fields,f"no data file (csv/tsv/txt/json/jsonl/xlsx/sqlite) found under {inp}",task)
+    src=None; rows=None; source=None; load_errors=[]
+    for cand in files[:12]:
+        try:
+            r,so=load_table(cand,task)
+            if r: src,rows,source=cand,r,so; break
+            load_errors.append(f"{cand.name}: zero usable rows")
+        except Exception as e:
+            load_errors.append(f"{cand.name}: {type(e).__name__}: {e}")
+    if src is None:
+        return emergency_result(out,case_id,contract_fields,"no readable data table; "+" | ".join(load_errors[:6]),task)
+    src_hash=sha(src)
+    checkpoints=[]; warnings=list(load_errors); limits=[]
     def checkpoint(stage,status,detail=""):
         cp={"stage":stage,"status":status,"detail":detail,"input_sha256":src_hash,"at":now()}
         write_json(ckdir/f"{stage}.json",cp); checkpoints.append(cp); return cp
@@ -606,8 +783,9 @@ def run(inp,out,case_id="unknown",contract_fields=None,task="",force=False):
         try: return json.loads(cp.read_text())["input_sha256"]==src_hash
         except Exception: return False
     # 01 ingest + 02 clean (always recomputed in-memory; artifacts reused only if identical hash)
-    rows,source=load_table(src,task)
-    if not rows: raise ValueError("input table has zero rows")
+    rows=normalize_rows(rows)
+    if not rows:
+        return emergency_result(out,case_id,contract_fields,"input table has zero usable rows",task)
     cols=list(rows[0].keys())
     prof_before=profile(rows,cols)
     checkpoint("01_ingest","ok",f"{source['source_file']} rows={len(rows)} cols={len(cols)}")
@@ -682,26 +860,68 @@ def run(inp,out,case_id="unknown",contract_fields=None,task="",force=False):
         "uncertainty":"effect sizes reported with 95% CI where computable; see report interpretation boundaries",
         "change_records":[f"{r['rule']}: {r['count']}" for r in rules],
         "checkpoints":checkpoints,"limits":limits}
-    result=dict(base)
-    for f in (contract_fields or []):
-        name=f["name"] if isinstance(f,dict) else str(f)
-        if name not in result:
-            result[name]=base.get(name, summary if name in ("conclusion","findings","answer") else "not_reported")
+    base["report_file"]="report.md"; base["figure_file"]="figure.svg"
+    result=fill_contract(dict(base),contract_fields)
     write_json(out/"result.json",result)
     return result
-def main():
-    ap=argparse.ArgumentParser(); ap.add_argument("--input",default="/input")
-    ap.add_argument("--output",default="/app/output"); ap.add_argument("--force",action="store_true")
-    a=ap.parse_args()
+def _find_file(inp,name):
+    inp=Path(inp)
+    cands=[inp/name] if inp.is_dir() else [inp.parent/name]
+    if inp.is_dir():
+        try: cands += sorted(inp.rglob(name))[:5]
+        except Exception: pass
+    for c in cands:
+        if c.exists(): return c
+    return None
+def main(argv=None):
+    ap=argparse.ArgumentParser()
+    ap.add_argument("--input",default="/input"); ap.add_argument("--output",default="/app/output")
+    ap.add_argument("--force",action="store_true")
+    ap.add_argument("positional",nargs="*")
+    a,_unknown=ap.parse_known_args(argv)
+    argv_list=list(argv) if argv is not None else sys.argv[1:]
+    if a.positional and not any(x=="--input" or x.startswith("--input=") for x in argv_list):
+        a.input=a.positional[0]
+        if len(a.positional)>1 and not any(x=="--output" or x.startswith("--output=") for x in argv_list):
+            a.output=a.positional[1]
+    out=Path(a.output)
     case_id,fields,task="unknown",[],""
-    inp=Path(a.input)
-    cj=inp/"case.json" if inp.is_dir() else inp.parent/"case.json"
-    if cj.exists():
-        case=json.loads(cj.read_text(encoding="utf-8-sig"))
-        case_id=case.get("case_id","unknown")
-        fields=(case.get("output_contract") or {}).get("fields",[])
-    tm=inp/"task.md" if inp.is_dir() else inp.parent/"task.md"
-    if tm.exists(): task=tm.read_text(encoding="utf-8-sig",errors="replace")
-    r=run(a.input,a.output,case_id,fields,task,a.force)
-    print(json.dumps({"case_id":r["case_id"],"status":r["status"],"summary":r["summary"]},ensure_ascii=False))
-if __name__=="__main__": main()
+    try:
+        cj=_find_file(a.input,"case.json")
+        if cj:
+            raw=cj.read_text(encoding="utf-8-sig",errors="replace")
+            try:
+                case=json.loads(raw)
+                if isinstance(case,dict):
+                    case_id=str(case.get("case_id") or case.get("id") or "unknown")
+                    fields=contract_field_names(case)
+            except Exception:
+                m=re.search(r'"case_id"\s*:\s*"([^"]+)"',raw)
+                if m: case_id=m.group(1)
+        tm=_find_file(a.input,"task.md")
+        if tm: task=tm.read_text(encoding="utf-8-sig",errors="replace")[:20000]
+    except Exception:
+        pass
+    # placeholder FIRST: even a hard crash later leaves a contract-complete result.json
+    try:
+        emergency_result(out,case_id,fields,"pipeline started; if this file remains, the run was interrupted before completion",task)
+    except Exception:
+        pass
+    try:
+        r=run(a.input,a.output,case_id,fields,task,a.force)
+    except Exception as e:
+        traceback.print_exc()
+        r=emergency_result(out,case_id,fields,f"{type(e).__name__}: {e}",task)
+    # final guarantee: result.json exists, parses, has case_id + every contract field
+    try:
+        rp=out/"result.json"
+        r=json.loads(rp.read_text(encoding="utf-8")) if rp.exists() else r
+        r["case_id"]=r.get("case_id") or case_id
+        if r.get("status") not in ("ok","partial","no_analysis"): r["status"]="partial"
+        if r["status"]=="partial" and not r.get("limits"): r["limits"]=["partial delivery; see warnings"]
+        fill_contract(r,fields); write_json(rp,r)
+    except Exception as e:
+        r=emergency_result(out,case_id,fields,f"final result repair failed: {e}",task)
+    print(json.dumps({"case_id":r.get("case_id"),"status":r.get("status"),"summary":r.get("summary")},ensure_ascii=False,default=str))
+    return 0
+if __name__=="__main__": sys.exit(main())

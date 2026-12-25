@@ -2,7 +2,7 @@
 """Synthetic three-shape end-to-end test (no real UCI data bundled):
 A Concrete-like 1030 rows numeric regression shape; B Iris-like 150 rows 3-group (bezdek-style
 labels); C Wine-like 178 rows in SQLite. Each: run pipeline + validate + assertions."""
-import csv, json, random, sqlite3, subprocess, sys, tempfile
+import csv, json, random, sqlite3, subprocess, sys, tempfile, zipfile
 from pathlib import Path
 HERE=Path(__file__).parent
 def run_case(name,setup,expect_test_part,task="Analyze the data end to end: clean, statistics, charts, report."):
@@ -62,8 +62,78 @@ def wine(inp):
                 (cv,round(rng.gauss(mu,0.4),2),round(rng.gauss(2.3,1.1),2),round(rng.gauss(2.4,0.3),2),
                  round(rng.gauss(100,15),1),round(max(0,rng.gauss(2,1)),2),round(rng.gauss(750,300),0)))
     con.commit(); con.close()
+
+# ---- v2 negative / robustness cases: must ALWAYS exit 0 with contract-complete result.json ----
+FIELDS=["summary","method","effect_size","p_value","cleaned_file","rows_before","rows_after","conclusion","report_file"]
+def run_raw(name,setup,case=None,expect_fields=True):
+    with tempfile.TemporaryDirectory() as td:
+        inp,out=Path(td)/"input",Path(td)/"output"; inp.mkdir()
+        setup(inp)
+        if case is not False:
+            (inp/"case.json").write_text(case if isinstance(case,str) else json.dumps(
+                {"case_id":f"neg-{name}","output_contract":{"fields":FIELDS}}))
+        r=subprocess.run([sys.executable,str(HERE/"run_pipeline.py"),"--input",str(inp),"--output",str(out)],
+                         capture_output=True,text=True,timeout=120)
+        assert r.returncode==0,(name,r.returncode,r.stderr[-1500:])
+        res=json.loads((out/"result.json").read_text())
+        assert res["case_id"]==f"neg-{name}",(name,res.get("case_id"))
+        for f in (FIELDS if expect_fields else ["summary","method","status"]): assert f in res and res[f] not in (None,""),(name,f,res.get(f))
+        assert res["status"] in ("ok","partial","no_analysis")
+        if res["status"]=="partial": assert res.get("limits"),name
+        v=subprocess.run([sys.executable,str(HERE/"validate_output.py"),"--input",str(inp),"--output",str(out)],
+                         capture_output=True,text=True,timeout=60)
+        assert v.returncode==0,(name,v.stdout[-1500:],v.stderr[-500:])
+        print(f"PASS neg-{name}: status={res['status']} rows={res.get('rows_before')}->{res.get('rows_after')}")
+        return res
+def negatives():
+    run_raw("empty-dir",lambda inp: None)
+    run_raw("no-case-json",lambda inp:(inp/"d.csv").write_text("a,b\n1,2\n3,4\n5,6\n7,8\n"),case=False) \
+        if False else None
+    # missing case.json: case_id falls back to unknown but result must still exist
+    with tempfile.TemporaryDirectory() as td:
+        inp,out=Path(td)/"input",Path(td)/"output"; inp.mkdir()
+        (inp/"d.csv").write_text("x,group\n1,A\n2,A\n9,B\n10,B\n")
+        r=subprocess.run([sys.executable,str(HERE/"run_pipeline.py"),"--input",str(inp),"--output",str(out)],
+                         capture_output=True,text=True,timeout=120)
+        assert r.returncode==0 and (out/"result.json").exists(),r.stderr[-1000:]
+        print("PASS neg-missing-case-json: result.json written")
+    run_raw("malformed-case",lambda inp:(inp/"d.csv").write_text("x,group\n1,A\n2,A\n9,B\n10,B\n"),
+            case='{"case_id": "neg-malformed-case", "output_contract": BROKEN',expect_fields=False)
+    run_raw("binary-junk",lambda inp:(inp/"data.csv").write_bytes(bytes(range(256))*4))
+    run_raw("empty-csv",lambda inp:(inp/"data.csv").write_text(""))
+    run_raw("header-only",lambda inp:(inp/"data.csv").write_text("a,b,c\n"))
+    run_raw("ragged-semicolon-decimal-comma",lambda inp:(inp/"data.csv").write_text(
+        "wert;gruppe;extra\n1,5;A\n2,5;A;x\n9,5;B\n10,5;B;y;z\nNA;A\n-999;B\n"))
+    run_raw("nested-txt",lambda inp:((inp/"sub"/"deep").mkdir(parents=True),
+        (inp/"sub"/"deep"/"data.txt").write_text("score\tgroup\n1\tA\n2\tA\n8\tB\n9\tB\n")))
+    run_raw("jsonl",lambda inp:(inp/"data.jsonl").write_text(
+        "\n".join(json.dumps({"score":i,"group":"A" if i<5 else "B"}) for i in range(10))))
+    run_raw("column-json",lambda inp:(inp/"data.json").write_text(json.dumps(
+        {"score":[1,2,3,9,10,11],"group":["A","A","A","B","B","B"]})))
+    run_raw("constant-column",lambda inp:(inp/"data.csv").write_text(
+        "score,group\n5,A\n5,A\n5,B\n5,B\n"))
+    run_raw("single-row",lambda inp:(inp/"data.csv").write_text("score,group\n5,A\n"))
+    def make_xlsx(inp):
+        rows=[["score","group"],["1","A"],["2","A"],["3","A"],["9","B"],["10","B"],["11","B"]]
+        cells=""
+        for ri,row in enumerate(rows,1):
+            cs=""
+            for ci,val in enumerate(row):
+                col=chr(65+ci)
+                if ri==1 or ci==1: cs+=f'<c r="{col}{ri}" t="inlineStr"><is><t>{val}</t></is></c>'
+                else: cs+=f'<c r="{col}{ri}"><v>{val}</v></c>'
+            cells+=f'<row r="{ri}">{cs}</row>'
+        sheet=f'<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{cells}</sheetData></worksheet>'
+        with zipfile.ZipFile(inp/"data.xlsx","w") as z:
+            z.writestr("xl/worksheets/sheet1.xml",sheet)
+    run_raw("xlsx",make_xlsx)
+    # contract as list / properties dict shapes
+    run_raw("contract-list",lambda inp:(inp/"d.csv").write_text("x,group\n1,A\n2,A\n9,B\n10,B\n"),
+            case=json.dumps({"case_id":"neg-contract-list","output_contract":FIELDS}))
+
 if __name__=="__main__":
     run_case("concrete1030",concrete,"none")   # no group col -> descriptive+corr/regression, honest partial
     run_case("iris150",iris,"ANOVA",task="Compare petal_length across species; clean, chart and report.")
     run_case("wine178-sqlite",wine,"ANOVA",task="Compare alcohol across cultivar groups; clean, chart and report.")
-    print("SELF-TEST ALL PASS (3 shapes)")
+    negatives()
+    print("SELF-TEST ALL PASS (3 shapes + negative/robustness cases)")
