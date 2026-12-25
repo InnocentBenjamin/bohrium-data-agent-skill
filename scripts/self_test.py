@@ -21,9 +21,18 @@ def run_case(name,setup,expect_test_part,task="Analyze the data end to end: clea
         assert v.returncode==0, v.stdout[-2000:]
         res=json.loads((out/"result.json").read_text())
         assert expect_test_part in (res["method"] or ""), res["method"]
-        assert res["status"] in ("ok","partial")
-        for f in ("figure.svg","figure.png","report.md","cleaned.csv","anomaly_list.csv"):
+        assert res["status"]=="ok", (name,res["status"],res.get("limits"))
+        assert res["analysis_mode"] in ("group_test","descriptive_correlation_ols"), res["analysis_mode"]
+        assert not res.get("limits")
+        for f in ("figure.svg","figure.png","report.md","cleaned.csv","anomaly_list.csv",
+                  "stats_descriptives.csv","stats_primary.csv","stats_correlations.csv",
+                  "stats_posthoc.csv","stats_table.md","manifest.json","reproduce.sh",
+                  "run_pipeline.py","validate_output.py","caption.md","cleaning_log.json"):
             assert (out/f).stat().st_size>0,f
+        assert res["deliverable_completeness"]["stages_ok"]==5
+        assert res["workflow_gain"]["external_dependencies"]==[]
+        assert res["quality_metrics"]["rows_after"]==res["rows_after"]
+        assert "checkpoints/01_ingest.json" in res["files"]
         print(f"PASS {name}: status={res['status']} method={res['method']} "
               f"rows={res['rows_before']}->{res['rows_after']} anomalies={res['anomaly_count']} "
               f"p={res['p_value']} effect={res['effect_size']}")
@@ -54,10 +63,10 @@ def iris(inp):
                             sp if i%17 else sp.upper()])  # case variants to merge
 def wine(inp):
     rng=random.Random(11); con=sqlite3.connect(inp/"wine.db")
-    con.execute("CREATE TABLE wine (cultivar TEXT, alcohol REAL, malic_acid REAL, ash REAL, magnesium REAL, flavanoids REAL, proline REAL)")
+    con.execute("CREATE TABLE wine (cultivar INTEGER, alcohol REAL, malic_acid REAL, ash REAL, magnesium REAL, flavanoids REAL, proline REAL)")
     con.execute("CREATE TABLE notes (x TEXT)"); con.execute("INSERT INTO notes VALUES ('ignore me')")
-    for cv,mu in [("class_1",13.7),("class_2",12.3),("class_3",13.2)]:
-        for i in range(59 if cv!="class_3" else 60):
+    for cv,mu in [(1,13.7),(2,12.3),(3,13.2)]:  # integer-coded grouping, as in UCI Wine
+        for i in range(59 if cv!=3 else 60):
             con.execute("INSERT INTO wine VALUES (?,?,?,?,?,?,?)",
                 (cv,round(rng.gauss(mu,0.4),2),round(rng.gauss(2.3,1.1),2),round(rng.gauss(2.4,0.3),2),
                  round(rng.gauss(100,15),1),round(max(0,rng.gauss(2,1)),2),round(rng.gauss(750,300),0)))
@@ -130,9 +139,20 @@ def negatives():
     # contract as list / properties dict shapes
     run_raw("contract-list",lambda inp:(inp/"d.csv").write_text("x,group\n1,A\n2,A\n9,B\n10,B\n"),
             case=json.dumps({"case_id":"neg-contract-list","output_contract":FIELDS}))
+    r=run_raw("output-files-field",lambda inp:(inp/"d.csv").write_text("x,group\n1,A\n2,A\n9,B\n10,B\n"),
+            case=json.dumps({"case_id":"neg-output-files-field","output_contract":
+                {"fields":FIELDS+["output_files","manifest_file","analysis_mode"]}}))
+    assert isinstance(r["output_files"],list), r["output_files"]
+    run_raw("tiny-values",lambda inp:(inp/"d.csv").write_text(
+        "score,group\n0.000123456,A\n0.000234567,A\n0.000345678,A\n0.000987654,B\n0.000876543,B\n0.000765432,B\n"))
+    run_raw("json-key-order",lambda inp:(inp/"data.jsonl").write_text(
+        '{"score":1,"group":"A"}\n{"group":"A","score":2}\n{"score":9,"group":"B"}\n{"group":"B","score":10}\n'))
 
 if __name__=="__main__":
-    run_case("concrete1030",concrete,"none")   # no group col -> descriptive+corr/regression, honest partial
+    res=run_case("concrete1030",concrete,"none")  # no group -> complete descriptive/corr/OLS, status ok
+    assert res["analysis_mode"]=="descriptive_correlation_ols"
+    assert res["p_value"]=="not_reported" and res["effect_size"]=="not_reported"
+    assert res["regression_summary"]["r_squared"] is not None
     run_case("iris150",iris,"ANOVA",task="Compare petal_length across species; clean, chart and report.")
     run_case("wine178-sqlite",wine,"ANOVA",task="Compare alcohol across cultivar groups; clean, chart and report.")
     negatives()
