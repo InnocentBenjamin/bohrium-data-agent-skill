@@ -10,3 +10,5 @@ Verify: `python3 validate_output.py --input /input --output /app/output`
 prints `"ok": true`. Package self-check: `python3 scripts/self_test.py`
 runs synthetic Concrete-1030 / Iris-150 / Wine-178-SQLite shapes
 end-to-end (pipeline + validator + assertions), all PASS.
+
+On bad/empty input the pipeline still exits 0 with a contract-complete partial result.json (error in limits) plus minimal artifacts — never no output.
