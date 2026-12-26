@@ -57,7 +57,11 @@ Never finish without result.json. Never fabricate results.
    anomaly_list.csv), category case canonicalisation, exact duplicates
    removed+logged, IQR outliers flagged in `_flags`, never deleted.
    Full-precision values; canonicalisation map + IQR fences in cleaning_log.
-3. **Stats**: descriptives; target/group by task.md naming first, then name
+3. **Stats**: descriptives; group selected first and excluded from outcome
+   candidates (never target==group; integer label column named `target` is a
+   grouping column), outcome by task intent (outcome-name hint, then
+   verb-object "predict/compare X", then earliest non-predictor mention —
+   "predict strength from cement…" picks strength, not cement), then name
    hints; decision table — Welch t / Mann-Whitney (tie-corrected) for
    2 groups, ANOVA / Kruskal-Wallis (exact chi-square p) for >2, by skew
    & n — always effect size + 95% CI (bootstrap B=500 seed 42 for

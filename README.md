@@ -46,3 +46,15 @@ reproduce.sh、增益显性字段；SVG 补 OLS 线、PNG 升级同源四面板�
 JSON 串列、Wine 整数 cultivar 误判、missing_cells 口径、output_files 契约类型等
 隐蔽 bug；校验器同源核对升级为硬门槛（表/图/报告/manifest 哈希）。保留 v2
 防崩兜底：异常仍契约完整 partial。评审由 agy 在包目录完成，按其 P0/P1 清单落地。
+
+## v4 定点修复（v3 最佳 63 后，单一假设、只修 2 处）
+
+假设：丢分不在缺工件，而在静默选错列 + 图文宣称不符（Antigravity 评审 +
+实证复现）。(1) `pick_vars`：先选 group 并从 outcome 候选排除（杜绝
+target==group 自比假效应量；整数标签列名为 `target` 按分组列处理），
+outcome 按 task 意图选（结果名提示 → 动词宾语 → 最早非预测变量提及），
+不再按 CSV 列序抢第一个被提及的数值列（"Predict strength from cement…"
+旧版误选 cement）。(2) `figure.svg` 无分组时补齐与 PNG 同源的
+|correlation| 排序面板（旧版为空框，与 SKILL/report 宣称矛盾），
+caption.md 面板 c 文案随实际绘图条件化（旧版写 "by None"）。
+不加新功能/文件；self_test 新增选列与图文回归断言。
