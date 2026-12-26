@@ -29,6 +29,10 @@ def run_case(name,setup,expect_test_part,task="Analyze the data end to end: clea
                   "stats_posthoc.csv","stats_table.md","manifest.json","reproduce.sh",
                   "run_pipeline.py","validate_output.py","caption.md","cleaning_log.json"):
             assert (out/f).stat().st_size>0,f
+        svg=(out/"figure.svg").read_text(); caption=(out/"caption.md").read_text()
+        assert "Group comparison (none)" not in svg and "by None" not in caption
+        if res["analysis_mode"]=="descriptive_correlation_ols":
+            assert "|correlation|" in svg and "|correlation|" in caption
         assert res["deliverable_completeness"]["stages_ok"]==5
         assert res["workflow_gain"]["external_dependencies"]==[]
         assert res["quality_metrics"]["rows_after"]==res["rows_after"]
@@ -147,12 +151,30 @@ def negatives():
         "score,group\n0.000123456,A\n0.000234567,A\n0.000345678,A\n0.000987654,B\n0.000876543,B\n0.000765432,B\n"))
     run_raw("json-key-order",lambda inp:(inp/"data.jsonl").write_text(
         '{"score":1,"group":"A"}\n{"group":"A","score":2}\n{"score":9,"group":"B"}\n{"group":"B","score":10}\n'))
+    # v4 pick_vars regressions: outcome by task intent, never target==group self-compare
+    def wine_target_csv(inp,task=None):
+        rows=["alcohol,malic_acid,target"]
+        for cv,mu in [(0,13.7),(1,12.3),(2,13.2)]:
+            rows+=[f"{mu+i*0.01:.2f},{2.0+i*0.05:.2f},{cv}" for i in range(10)]
+        (inp/"wine.csv").write_text("\n".join(rows)+"\n")
+        if task: (inp/"task.md").write_text(task)
+    r=run_raw("wine-target-label",lambda inp:wine_target_csv(
+        inp,"Compare alcohol across target groups. Clean, chart and report."))
+    assert r["group"]=="target" and r["target"]=="alcohol",(r["target"],r["group"])
+    r=run_raw("wine-target-across-only",lambda inp:wine_target_csv(
+        inp,"Compare measurements across target groups. Clean, chart and report."))
+    assert r["group"]=="target" and r["target"]!="target",(r["target"],r["group"])
+    r=run_raw("wine-target-generic",lambda inp:wine_target_csv(inp))
+    assert r["group"]=="target" and r["target"]!="target",(r["target"],r["group"])
 
 if __name__=="__main__":
     res=run_case("concrete1030",concrete,"none")  # no group -> complete descriptive/corr/OLS, status ok
     assert res["analysis_mode"]=="descriptive_correlation_ols"
     assert res["p_value"]=="not_reported" and res["effect_size"]=="not_reported"
     assert res["regression_summary"]["r_squared"] is not None
+    res=run_case("concrete-predict-from",concrete,"none",
+        task="Predict strength from cement, slag, water and age; clean, chart and report.")
+    assert res["target"]=="strength",res["target"]  # not first-mentioned predictor cement
     run_case("iris150",iris,"ANOVA",task="Compare petal_length across species; clean, chart and report.")
     run_case("wine178-sqlite",wine,"ANOVA",task="Compare alcohol across cultivar groups; clean, chart and report.")
     negatives()

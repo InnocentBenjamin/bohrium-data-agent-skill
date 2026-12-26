@@ -355,25 +355,46 @@ def _named_in_task(col,task):
 def pick_vars(cols,prof,task):
     numeric=[c for c in cols if prof[c]["kind"]=="numeric"]
     cats=[c for c in cols if prof[c]["kind"]=="categorical" and 2<=prof[c]["unique"]<=12]
-    # task explicitly naming a low-cardinality numeric column as grouping ("across/by X")
+    # task explicitly naming a low-cardinality numeric column as grouping ("across/by X"),
+    # or a low-cardinality integer column literally named "target" (sklearn-style Wine
+    # label 0/1/2): both are grouping candidates, never the outcome.
     for c in numeric:
-        if c not in cats and 2<=prof[c]["unique"]<=12 and re.search(
-                r"(across|by|grouped by|per)\s+`?"+re.escape(c)+r"`?(?![A-Za-z0-9_])",task,re.I):
+        if c not in cats and 2<=prof[c]["unique"]<=12 and (
+                re.fullmatch(r"target",c,re.I) or re.search(
+                r"(across|by|grouped by|per)\s+`?"+re.escape(c)+r"`?(?![A-Za-z0-9_])",task,re.I)):
             cats.append(c)
-    target=None
-    for c in numeric:  # task.md naming a column wins over heuristics
-        if _named_in_task(c,task): target=c; break
-    if not target:
-     for c in numeric:
-        if re.search(r"(target|outcome|strength|score|y$|label|结果|强度|目标)",c,re.I): target=c; break
-    if not target and numeric: target=numeric[-1]
+    # group first, so it can be excluded from outcome candidates (target==group would
+    # silently produce a fake self-comparison effect size)
     group=None
     for c in cats:
         if _named_in_task(c,task): group=c; break
     if not group:
      for c in cats:
-        if re.search(r"(group|class|species|cultivar|type|category|treatment|组|类|品种)",c,re.I): group=c; break
+        if re.search(r"(group|class|species|cultivar|type|category|treatment|target|组|类|品种)",c,re.I): group=c; break
     if not group and cats: group=min(cats,key=lambda c:prof[c]["unique"])
+    cands=[c for c in numeric if c!=group]
+    # outcome by task intent, not CSV column order: "Predict strength from cement,
+    # water, age" must pick strength, not the first-mentioned predictor cement.
+    hint=r"(target|outcome|strength|score|y$|label|结果|强度|目标)"
+    named=[c for c in cands if _named_in_task(c,task)]
+    target=next((c for c in named if re.search(hint,c,re.I)),None)
+    if not target and named:  # verb-object: "predict/compare/model X ..."
+        verb=r"(?:predict|explain|model|compare|analy[sz]e|difference in|effect on|outcome is|target is)\s+(?:the\s+|mean\s+|average\s+)?`?"
+        hits=[(m.start(),c) for c in named
+              for m in [re.search(verb+re.escape(c)+r"`?(?![A-Za-z0-9_])",task,re.I)] if m]
+        if hits: target=min(hits)[1]
+    if not target and named:  # earliest mention not in predictor position ("from/using/by X")
+        def first_free(c):
+            for m in re.finditer(r"(?<![A-Za-z0-9_])"+re.escape(c)+r"(?![A-Za-z0-9_])",task,re.I):
+                if not re.search(r"(?:from|using|given|across|by|per|grouped by|versus|vs|against)\s+`?$",
+                                 task[:m.start()],re.I):
+                    return m.start()
+            return None
+        hits=[(p,c) for c in named for p in [first_free(c)] if p is not None]
+        target=min(hits)[1] if hits else named[0]
+    if not target:
+        target=next((c for c in cands if re.search(hint,c,re.I)),None)
+    if not target and cands: target=cands[-1]
     return target,group,numeric,cats
 def col_vals(rows,c):
     return [(r,to_num(r.get(c))) for r in rows if to_num(r.get(c)) is not None]
@@ -599,8 +620,9 @@ def svg_charts(rows,stats,outdir):
             parts.append(f'<line x1="{x0}" y1="{_cy(ya):.1f}" x2="{x0+w}" y2="{_cy(yb):.1f}" stroke="#333" stroke-width="1.5"/>')
         parts.append(f'<text x="{x0}" y="{y0+h+16}">r={fmt((stats.get("correlations") or [{}])[0].get("pearson_r"))} '
                      f'R2={fmt(reg.get("r_squared"))} n={reg.get("n")} (line=OLS fit)</text>')
-    # (c) group mean+-SD or missing
-    x0,y0,w,h=panel(10,325,465,305,f"(c) {target} by {group}" if group else "(c) Group comparison (none)")
+    # (c) group mean+-SD, or |correlation| ranking when no grouping column (as in PNG)
+    x0,y0,w,h=panel(10,325,465,305,f"(c) {target} by {group}" if group
+                    else f"(c) Top |correlation| with {target}")
     gs=stats.get("group_stats") or {}
     if gs:
         mx=max(v["mean"]+(v["sd"] or 0) for v in gs.values()) or 1
@@ -615,6 +637,18 @@ def svg_charts(rows,stats,outdir):
                          f'<text x="{x0+i*bw+6:.1f}" y="{y0+h+16}">{esc(k)} n={v["n"]}</text>'
                          f'<text x="{x0+i*bw+6:.1f}" y="{by-err-4:.1f}">{fmt(v["mean"])}</text>')
         parts.append(f'<text x="{x0}" y="{y0+h+30}">bars=mean, whiskers=+/-1 SD</text>')
+    else:
+        corrs=(stats.get("correlations") or [])[:8]
+        if corrs:
+            bw=w/len(corrs)
+            for i,c in enumerate(corrs):
+                bh=h*abs(c["pearson_r"]); by=y0+h-bh; cx=x0+i*bw+bw/2
+                parts.append(f'<rect x="{x0+i*bw+6:.1f}" y="{by:.1f}" width="{bw-12:.1f}" height="{bh:.1f}" fill="#54A24B"/>'
+                             f'<text x="{cx:.1f}" y="{y0+h+16}" text-anchor="middle">{esc(str(c["variable"])[:10])}</text>'
+                             f'<text x="{cx:.1f}" y="{by-4:.1f}" text-anchor="middle">{fmt(c["pearson_r"],3)}</text>')
+            parts.append(f'<text x="{x0}" y="{y0+h+30}">bars=|Pearson r| with {esc(target)}, signed r labelled; no grouping column</text>')
+        else:
+            parts.append(f'<text x="{x0}" y="{y0+24}">No grouping column and no correlation available.</text>')
     # (d) missing per column
     x0,y0,w,h=panel(485,325,465,305,"(d) Missing cells per column (after cleaning)")
     desc=stats.get("descriptives") or {}
@@ -1104,12 +1138,15 @@ def run(inp,out,case_id="unknown",contract_fields=None,task="",force=False):
         checkpoint("04_viz","degraded","; ".join(viz_errors))
         limits.append("visualization failed: "+"; ".join(viz_errors)); warnings.extend(viz_errors)
     mark("04_viz")
-    # caption
+    # caption (panel c wording follows what was actually drawn)
+    panel_c=(f"(c) {stats.get('target')} by {stats.get('group')}, mean +/- SD, n labelled. "
+             if stats.get("group_stats") else
+             f"(c) Top |correlation| with {stats.get('target')} (signed Pearson r labelled; "
+             f"no grouping column). ")
     (out/"caption.md").write_text(
         f"Figure. (a) Distribution of {stats.get('target')} (n={(stats.get('descriptives') or {}).get(stats.get('target'),{}).get('n','not_reported')}). "
-        f"(b) Strongest predictor vs target. (c) {stats.get('target')} by {stats.get('group')}, mean +/- SD, n labelled. "
-        f"(d) Missing cells per column after cleaning (or |correlation| ranking in panel c when "
-        f"no grouping column). {analysis_sentence(stats)}\n",encoding="utf-8")
+        f"(b) Strongest predictor vs target. " + panel_c +
+        f"(d) Missing cells per column after cleaning. {analysis_sentence(stats)}\n",encoding="utf-8")
     # 05 report + result
     meta={"case_id":case_id,"generated_at":now(),"source":source,"source_sha256":src_hash,
           "columns":cols,"cleaned_sha256":sha(out/"cleaned.csv")}
