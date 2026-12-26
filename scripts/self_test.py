@@ -37,6 +37,8 @@ def run_case(name,setup,expect_test_part,task="Analyze the data end to end: clea
         assert res["workflow_gain"]["external_dependencies"]==[]
         assert res["quality_metrics"]["rows_after"]==res["rows_after"]
         assert "checkpoints/01_ingest.json" in res["files"]
+        assert not (out/"checkpoints"/"emergency.json").exists()
+        assert all("\\" not in f for f in res["files"])
         print(f"PASS {name}: status={res['status']} method={res['method']} "
               f"rows={res['rows_before']}->{res['rows_after']} anomalies={res['anomaly_count']} "
               f"p={res['p_value']} effect={res['effect_size']}")

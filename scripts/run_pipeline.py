@@ -934,7 +934,7 @@ def write_manifest(out,meta,checkpoints,stage_seconds,elapsed):
     out=Path(out); artifacts=[]
     for f in sorted(out.rglob("*")):
         if f.is_file() and f.name not in ("manifest.json","result.json"):
-            artifacts.append({"path":str(f.relative_to(out)),"bytes":f.stat().st_size,"sha256":sha(f)})
+            artifacts.append({"path":f.relative_to(out).as_posix(),"bytes":f.stat().st_size,"sha256":sha(f)})
     manifest={"case_id":meta.get("case_id"),"generated_at":now(),
         "python_version":sys.version.split()[0],"deterministic_seed":42,
         "external_dependencies":[],"command":"python3 run_pipeline.py --input /input --output /app/output",
@@ -950,7 +950,7 @@ def write_manifest(out,meta,checkpoints,stage_seconds,elapsed):
     return manifest
 def list_files(out):
     out=Path(out)
-    return sorted({str(f.relative_to(out)) for f in out.rglob("*") if f.is_file()}|{"result.json","manifest.json"})
+    return sorted({f.relative_to(out).as_posix() for f in out.rglob("*") if f.is_file()}|{"result.json","manifest.json"})
 # ---------- contract / emergency delivery ----------
 def contract_field_names(case):
     names=[]
@@ -1174,6 +1174,10 @@ def run(inp,out,case_id="unknown",contract_fields=None,task="",force=False):
             f"figures={viz_files}); see warnings")
     elapsed=round(time.perf_counter()-t_start,3)
     meta.update({"analysis_mode":mode,"status":status})
+    # success path: remove the startup emergency placeholder so a complete
+    # delivery carries no stale "partial" checkpoint file
+    try: (out/"checkpoints"/"emergency.json").unlink(missing_ok=True)
+    except Exception: pass
     write_manifest(out,meta,checkpoints,stage_seconds,elapsed)
     artifacts={name:(out/name).exists() and (out/name).stat().st_size>0 for name in
         ("cleaned.csv","anomaly_list.csv","cleaning_log.json","profile_before.json","profile_after.json",
