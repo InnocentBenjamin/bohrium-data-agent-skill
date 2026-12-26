@@ -45,3 +45,7 @@ agy 包目录评审后按 P0/P1 落地：status 与组间检验解耦（Concrete
 （SVG OLS 线 + PNG 四面板）、统计补强（bootstrap CI、MW 事后、精确卡方 p）、
 隐蔽 bug 修复（精度/串列/整数分组/missing 口径/契约类型）、校验器硬门槛。
 保留 v2 防崩兜底。文件数与 GITHUB_URL 不变。
+
+v5 定点修（最佳67后）：成功交付删除启动 emergency 占位 checkpoint（不再残留
+partial 字样文件）；files/manifest 路径统一 POSIX 分隔符（Windows 自检断言修复）。
+其余不动，文件数与 GITHUB_URL 不变。
